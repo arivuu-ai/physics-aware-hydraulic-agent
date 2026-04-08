@@ -2,9 +2,12 @@
 serve.py — Component D: Inference Interface (JSONL-aligned version)
 """
 
+import bisect
+from collections import deque
 from pathlib import Path
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+import threading
 
 import json
 import logging
@@ -196,6 +199,90 @@ class TelemetryReading(BaseModel):
     payload: Dict[str, Any] = Field(default_factory=dict)
 
 
+MAX_BUFFER_WINDOW_MS: int = 60_000  # 60 seconds — matches the largest rolling window
+
+
+class TelemetryBuffer:
+    """
+    Thread-safe, time-sorted rolling buffer of TelemetryReading objects.
+
+    Readings are stored in a deque ordered by ts_ms (ascending). On each
+    ``add`` call, readings older than MAX_BUFFER_WINDOW_MS relative to the
+    newest arrival are pruned so the deque never grows unbounded.
+
+    The buffer is keyed per incident_id and lives for the lifetime of the
+    service process (see ``_incident_buffers`` below).
+    """
+
+    def __init__(self, max_window_ms: int = MAX_BUFFER_WINDOW_MS) -> None:
+        self._max_window_ms = max_window_ms
+        self._buf: deque = deque()          # deque[TelemetryReading], oldest-first
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------------
+    # Mutation
+    # ------------------------------------------------------------------
+
+    def add(self, reading: TelemetryReading) -> None:
+        """Insert *reading* and prune readings that have fallen outside the window."""
+        with self._lock:
+            # Insert in sorted position so the deque stays time-ordered even
+            # if readings arrive slightly out of order.
+            if self._buf and reading.ts_ms < self._buf[-1].ts_ms:
+                keys = [r.ts_ms for r in self._buf]
+                idx = bisect.bisect_left(keys, reading.ts_ms)
+                self._buf.insert(idx, reading)
+            else:
+                self._buf.append(reading)
+
+            self._prune()
+
+    def _prune(self) -> None:
+        """Remove readings older than max_window_ms relative to the newest entry."""
+        if not self._buf:
+            return
+        cutoff_ms = self._buf[-1].ts_ms - self._max_window_ms
+        while self._buf and self._buf[0].ts_ms < cutoff_ms:
+            self._buf.popleft()
+
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
+
+    def get_window(self, window_ms: int) -> List[TelemetryReading]:
+        """
+        Return all readings within the most recent *window_ms* milliseconds.
+
+        The returned list is a snapshot (not a view) ordered oldest-first.
+        """
+        with self._lock:
+            if not self._buf:
+                return []
+            cutoff_ms = self._buf[-1].ts_ms - window_ms
+            return [r for r in self._buf if r.ts_ms >= cutoff_ms]
+
+    def get_all(self) -> List[TelemetryReading]:
+        """Return a snapshot of all buffered readings, oldest-first."""
+        with self._lock:
+            return list(self._buf)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._buf)
+
+
+# One buffer per incident_id; persists for the lifetime of the process.
+_incident_buffers: Dict[str, TelemetryBuffer] = {}
+_buffers_lock = threading.Lock()
+
+
+def _get_or_create_buffer(incident_id: str) -> TelemetryBuffer:
+    with _buffers_lock:
+        if incident_id not in _incident_buffers:
+            _incident_buffers[incident_id] = TelemetryBuffer()
+        return _incident_buffers[incident_id]
+
+
 class PredictionRequest(BaseModel):
     incident_id: str = Field(..., min_length=1)
     telemetry: List[TelemetryReading] = Field(..., min_length=1)
@@ -240,99 +327,195 @@ class HealthResponse(BaseModel):
     model_version: Optional[str] = None
 
 
+# ---------------------------------------------------------------------------
+# Feature-construction constants — must stay in sync with features.py
+# ---------------------------------------------------------------------------
+
+# Payload key → short column suffix, per stream type.
+# Combined with stream_type prefix to form the full column name used during
+# training (e.g. "pump_discharge_pressure", "supply_residual_pressure").
+_STREAM_KEY_MAP: Dict[str, Dict[str, str]] = {
+    "pump": {
+        "engine_rpm": "rpm",
+        "throttle_pct": "throttle",
+        "intake_pressure_psi": "intake_pressure",
+        "discharge_pressure_psi": "discharge_pressure",
+        "tank_level_gal": "tank_level",
+    },
+    "nozzle": {
+        "nozzle_pressure_psi": "nozzle_pressure",
+        "flow_gpm": "flow_estimate",
+        "nozzle_setting_gpm": "nozzle_setting",
+    },
+    "supply": {
+        "residual_pressure_psi": "residual_pressure",
+        "static_pressure_psi": "static_pressure",
+    },
+}
+
+# Rolling window sizes in milliseconds — mirrors features.py DEFAULT_WINDOW_SIZES=[10,30,60].
+_WINDOW_MS: List[int] = [10_000, 30_000, 60_000]
+_WINDOW_LABELS: List[str] = ["10s", "30s", "60s"]
+
+
 def construct_features(
     telemetry: List[TelemetryReading], feature_columns: List[str]
 ) -> np.ndarray:
-    rows: List[Dict[str, Any]] = []
+    """
+    Build a single feature vector from a time-sorted TelemetryReading snapshot
+    (sourced from TelemetryBuffer.get_all()).
+
+    Rolling-stat parity with features.py:
+      • Shift(1) guard  — each window uses readings strictly BEFORE current_ts,
+                          matching the groupby().shift(1) applied in training.
+      • min_periods=1   — mean / min / max compute with ≥ 1 prior reading.
+      • ddof=1 for std  — requires ≥ 2 prior readings; otherwise NaN, matching
+                          pandas Rolling.std() default.
+      • Time-based windows — readings where
+          current_ts_ms - reading_ts_ms < window_ms  (no row-count assumption).
+      • Domain features mirror _add_domain_features() in features.py exactly,
+        including replace(0, NaN) for the nozzle/pump pressure ratio and the
+        polyfit slope for supply residual trend.
+    """
+    if not telemetry:
+        return np.full((1, len(feature_columns)), np.nan, dtype=np.float64)
+
+    # ------------------------------------------------------------------ #
+    # 1. Decode payload into per-column time series                       #
+    #    col_series: {col_name: [(ts_ms, value), ...]}  oldest-first      #
+    # ------------------------------------------------------------------ #
+    col_series: Dict[str, List[Tuple[int, float]]] = {}
 
     for reading in telemetry:
-        row: Dict[str, Any] = {
-            "ts_ms": reading.ts_ms,
-            "stream_type": reading.stream_type,
-        }
+        key_map = _STREAM_KEY_MAP.get(reading.stream_type, {})
+        for k, raw_v in reading.payload.items():
+            if not isinstance(raw_v, (int, float)):
+                continue
+            v = float(raw_v)
+            if v != v:  # NaN guard
+                continue
+            short = key_map.get(k, k)
+            col_name = f"{reading.stream_type}_{short}"
+            col_series.setdefault(col_name, []).append((reading.ts_ms, v))
 
-        if reading.stream_type == "pump":
-            key_map = {
-                "engine_rpm": "rpm",
-                "throttle_pct": "throttle",
-                "intake_pressure_psi": "intake_pressure",
-                "discharge_pressure_psi": "discharge_pressure",
-                "tank_level_gal": "tank_level",
-            }
-        elif reading.stream_type == "nozzle":
-            key_map = {
-                "nozzle_pressure_psi": "nozzle_pressure",
-                "flow_gpm": "flow_estimate",
-                "nozzle_setting_gpm": "nozzle_setting",
-            }
-        elif reading.stream_type == "supply":
-            key_map = {
-                "residual_pressure_psi": "residual_pressure",
-                "static_pressure_psi": "static_pressure",
-            }
-        else:
-            key_map = {}
+    if not col_series:
+        return np.full((1, len(feature_columns)), np.nan, dtype=np.float64)
 
-        for k, v in reading.payload.items():
-            renamed = key_map.get(k, k)
-            col_name = f"{reading.stream_type}_{renamed}"
-            row[col_name] = v
+    # Buffer guarantees oldest-first order; sort defensively in case caller
+    # passes an unsorted snapshot.
+    for col in col_series:
+        col_series[col].sort(key=lambda x: x[0])
 
-        rows.append(row)
+    # current_ts: timestamp of the most recent observation across all streams.
+    current_ts: int = max(pts[-1][0] for pts in col_series.values())
 
-    df = pd.DataFrame(rows).sort_values("ts_ms")
+    feature_dict: Dict[str, float] = {}
 
-    feature_dict: Dict[str, Any] = {}
+    # ------------------------------------------------------------------ #
+    # 2. Current (latest) value for each column                           #
+    # ------------------------------------------------------------------ #
+    current_vals: Dict[str, float] = {}
+    for col, pts in col_series.items():
+        # Latest reading at or before current_ts.
+        candidates = [v for ts, v in pts if ts <= current_ts]
+        if candidates:
+            current_vals[col] = candidates[-1]
+            feature_dict[col] = candidates[-1]
 
-    numeric_cols = [
-        c
-        for c in df.columns
-        if c not in ("ts_ms", "stream_type")
-        and pd.api.types.is_numeric_dtype(df[c])
-    ]
+    # ------------------------------------------------------------------ #
+    # 3. Rolling stats — mirrors _add_rolling_features() in features.py  #
+    # ------------------------------------------------------------------ #
+    for col, pts in col_series.items():
+        # "prior" replicates shift(1): exclude the reading at current_ts
+        # so the current observation is never part of its own window.
+        prior: List[Tuple[int, float]] = [(ts, v) for ts, v in pts if ts < current_ts]
 
-    for col in numeric_cols:
-        series = df[col].dropna()
-        if series.empty:
-            feature_dict[col] = np.nan
-            continue
+        for w_ms, w_label in zip(_WINDOW_MS, _WINDOW_LABELS):
+            cutoff_ts = current_ts - w_ms
+            window_vals = np.array(
+                [v for ts, v in prior if ts >= cutoff_ts], dtype=np.float64
+            )
+            n = len(window_vals)
 
-        feature_dict[col] = series.iloc[-1]
+            # mean / min / max: min_periods=1 — compute with at least one reading.
+            feature_dict[f"{col}_mean_{w_label}"] = float(np.mean(window_vals))          if n >= 1 else np.nan
+            feature_dict[f"{col}_min_{w_label}"]  = float(np.min(window_vals))           if n >= 1 else np.nan
+            feature_dict[f"{col}_max_{w_label}"]  = float(np.max(window_vals))           if n >= 1 else np.nan
+            # std: ddof=1 — matches pandas Rolling.std(); NaN when n < 2.
+            feature_dict[f"{col}_std_{w_label}"]  = float(np.std(window_vals, ddof=1))   if n >= 2 else np.nan
 
-        for suffix, func in [
-            ("mean", np.nanmean),
-            ("std", np.nanstd),
-            ("min", np.nanmin),
-            ("max", np.nanmax),
-        ]:
-            for w_label in ["10s", "30s", "60s"]:
-                key = f"{col}_{suffix}_{w_label}"
-                if key in feature_columns:
-                    feature_dict[key] = func(series.values)
+    # ------------------------------------------------------------------ #
+    # 4. Domain features — mirrors _add_domain_features() in features.py #
+    # ------------------------------------------------------------------ #
+    ip: float = current_vals.get("pump_intake_pressure", np.nan)
+    dp: float = current_vals.get("pump_discharge_pressure", np.nan)
+    np_: float = current_vals.get("nozzle_nozzle_pressure", np.nan)
+    tl: float = current_vals.get("pump_tank_level", np.nan)
+    rp: float = current_vals.get("supply_residual_pressure", np.nan)
 
-    ip = feature_dict.get("pump_intake_pressure", np.nan)
-    dp = feature_dict.get("pump_discharge_pressure", np.nan)
-
+    # -- pressure_differential & pressure_diff_roc ----------------------
     if not (np.isnan(ip) or np.isnan(dp)):
-        feature_dict["pressure_differential"] = dp - ip
-        feature_dict["pressure_diff_roc"] = 0.0
+        diff_now = dp - ip
+        feature_dict["pressure_differential"] = diff_now
 
-    np_ = feature_dict.get("nozzle_nozzle_pressure", np.nan)
-    if not np.isnan(np_) and not np.isnan(dp) and dp != 0:
-        feature_dict["nozzle_pump_ratio"] = np_ / dp
-        feature_dict["nozzle_pump_divergence"] = 0.0
+        # diff() of pressure_differential: subtract the value at the most
+        # recent prior pump reading (replicates groupby().diff()).
+        ip_prior = [v for ts, v in col_series.get("pump_intake_pressure", []) if ts < current_ts]
+        dp_prior = [v for ts, v in col_series.get("pump_discharge_pressure", []) if ts < current_ts]
+        if ip_prior and dp_prior:
+            feature_dict["pressure_diff_roc"] = diff_now - (dp_prior[-1] - ip_prior[-1])
+        else:
+            feature_dict["pressure_diff_roc"] = np.nan
 
-    tl = feature_dict.get("pump_tank_level", np.nan)
+    # -- tank_level_roc & tank_time_to_empty ----------------------------
     if not np.isnan(tl):
-        tl_series = df.get("pump_tank_level", pd.Series(dtype=float)).dropna()
-        if len(tl_series) > 1:
-            feature_dict["tank_level_roc"] = float(tl_series.diff().iloc[-1])
-            roc = feature_dict["tank_level_roc"]
-            if roc < 0:
-                feature_dict["tank_time_to_empty"] = -tl / roc
-            else:
-                feature_dict["tank_time_to_empty"] = np.nan
+        tank_prior = [v for ts, v in col_series.get("pump_tank_level", []) if ts < current_ts]
+        if tank_prior:
+            roc = tl - tank_prior[-1]
+            feature_dict["tank_level_roc"] = roc
+            # mirrors: np.where(tank_level_roc < 0, -level / roc, NaN)
+            feature_dict["tank_time_to_empty"] = (-tl / roc) if roc < 0 else np.nan
+        else:
+            feature_dict["tank_level_roc"] = np.nan
+            feature_dict["tank_time_to_empty"] = np.nan
 
+    # -- nozzle_pump_ratio & nozzle_pump_divergence ---------------------
+    if not (np.isnan(np_) or np.isnan(dp)):
+        # mirrors: dischargepressurepsi.replace(0, np.nan)
+        dp_safe = dp if dp != 0.0 else np.nan
+        ratio: float = (np_ / dp_safe) if not np.isnan(dp_safe) else np.nan
+        feature_dict["nozzle_pump_ratio"] = ratio
+
+        # diff() of nozzle_pump_ratio
+        np_prior = [v for ts, v in col_series.get("nozzle_nozzle_pressure", []) if ts < current_ts]
+        dp_prior2 = [v for ts, v in col_series.get("pump_discharge_pressure", []) if ts < current_ts]
+        if np_prior and dp_prior2 and not np.isnan(ratio):
+            prev_dp_safe = dp_prior2[-1] if dp_prior2[-1] != 0.0 else np.nan
+            prev_ratio = (np_prior[-1] / prev_dp_safe) if not np.isnan(prev_dp_safe) else np.nan
+            feature_dict["nozzle_pump_divergence"] = (
+                (ratio - prev_ratio) if not np.isnan(prev_ratio) else np.nan
+            )
+        else:
+            feature_dict["nozzle_pump_divergence"] = np.nan
+
+    # -- supply_residual_trend_{10,30}s ---------------------------------
+    # mirrors: shifted rolling polyfit on residualpressurepsi in features.py.
+    # "shifted" → uses prior readings only (ts < current_ts).
+    if not np.isnan(rp):
+        rp_prior = [(ts, v) for ts, v in col_series.get("supply_residual_pressure", []) if ts < current_ts]
+        for w_ms, w_label in [(10_000, "10s"), (30_000, "30s")]:
+            cutoff_ts = current_ts - w_ms
+            window_rp = [v for ts, v in rp_prior if ts >= cutoff_ts]
+            if len(window_rp) > 1:
+                slope = float(np.polyfit(range(len(window_rp)), window_rp, 1)[0])
+            else:
+                # mirrors: lambda x: 0.0 if len(x) <= 1
+                slope = 0.0
+            feature_dict[f"supply_residual_trend_{w_label}"] = slope
+
+    # ------------------------------------------------------------------ #
+    # 5. Assemble vector in model-expected column order                   #
+    # ------------------------------------------------------------------ #
     vector = [feature_dict.get(col, np.nan) for col in feature_columns]
     return np.array(vector, dtype=np.float64).reshape(1, -1)
 
@@ -454,10 +637,28 @@ async def predict(request: PredictionRequest):
             status_code=503, detail="Model not loaded — service not ready"
         )
 
+    # Feed incoming readings into the persistent per-incident buffer so that
+    # rolling windows can draw on history accumulated across prior API calls.
+    buf = _get_or_create_buffer(request.incident_id)
+    for reading in request.telemetry:
+        buf.add(reading)
+
+    # Use the full 60-second history for feature construction rather than only
+    # the readings that arrived in this single request.
+    buffered_telemetry = buf.get_all()
+    logger.debug(
+        "Buffer[%s]: %d readings spanning %dms",
+        request.incident_id,
+        len(buffered_telemetry),
+        (buffered_telemetry[-1].ts_ms - buffered_telemetry[0].ts_ms)
+        if len(buffered_telemetry) > 1
+        else 0,
+    )
+
     start = time.perf_counter()
     try:
         features = construct_features(
-            request.telemetry, model_state.feature_columns
+            buffered_telemetry, model_state.feature_columns
         )
     except Exception as e:
         logger.error(f"Feature construction failed: {e}")
