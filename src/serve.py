@@ -20,6 +20,8 @@ import numpy as np
 import pandas as pd
 import shap
 from fastapi import FastAPI, HTTPException, Request
+
+from protocol_manager import AgentProtocolManager, SeverityLevel
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings
@@ -29,6 +31,23 @@ class Settings(BaseSettings):
     model_dir: str = os.getenv("WATEROPS_MODEL_DIR", "./artifacts")
     log_level: str = os.getenv("WATEROPS_LOG_LEVEL", "INFO")
     enable_shap: bool = os.getenv("WATEROPS_ENABLE_SHAP", "true").lower() == "true"
+    # Number of consecutive CRITICAL prediction cycles required before
+    # EMERGENCY_RESPONSE is emitted.  Override via WATEROPS_CONFIRMATION_WINDOW.
+    emergency_confirmation_window: int = int(
+        os.getenv(
+            "WATEROPS_CONFIRMATION_WINDOW",
+            str(AgentProtocolManager.DEFAULT_CONFIRMATION_WINDOW),
+        )
+    )
+    # Seconds after an EMERGENCY_RESPONSE during which subsequent CRITICAL
+    # readings return EMERGENCY_RESPONSE_ACTIVE (rate-limiting / cooldown).
+    # Override via WATEROPS_COOLDOWN_SECONDS.
+    emergency_cooldown_seconds: int = int(
+        os.getenv(
+            "WATEROPS_COOLDOWN_SECONDS",
+            str(AgentProtocolManager.DEFAULT_COOLDOWN_MS // 1000),
+        )
+    )
 
     class Config:
         env_prefix = "WATEROPS_"
@@ -165,32 +184,174 @@ def build_reasoning(
     return {"top_drivers": top_features, "insight": insight}
 
 
-def build_agent_protocol(risk_score: float, threshold: float) -> Dict[str, str]:
-    if risk_score < threshold:
+def build_agent_protocol(
+    risk_score: float,
+    threshold: float,
+    manager: AgentProtocolManager,
+    ts_ms: int,
+) -> Dict[str, Any]:
+    """
+    Determine the agent action protocol with consecutive-window debouncing
+    and cooldown-based alert rate-limiting.
+
+    Every call records the current SeverityLevel in *manager*.  The CRITICAL
+    path is gated by two checks (evaluated in order):
+
+      1. Cooldown active  → EMERGENCY_RESPONSE_ACTIVE  (re-escalation suppressed)
+      2. Window confirmed → PENDING_EMERGENCY_ESCALATION (fresh escalation)
+      3. Neither          → ELEVATED_MONITORING          (spike suppressed)
+
+    Return schema
+    -------------
+    {
+      "action_state"          : str   # machine-readable state enum
+      "suggested_action"      : str   # human-readable operator guidance
+      "escalation_required"   : bool  # True → upstream notification required
+      "human_override_required": bool # True → blocked until operator acks
+      "justification"         : str   # plain-English derivation of the decision
+    }
+
+    Parameters
+    ----------
+    risk_score : float              Model probability output [0, 1].
+    threshold  : float              Minimum score to exceed NORMAL severity.
+    manager    : AgentProtocolManager
+                                    Per-incident state.  Must be the same
+                                    instance across calls for the same
+                                    incident so history accumulates correctly.
+    ts_ms      : int                Wall-clock epoch-ms of this prediction cycle.
+    """
+    # ------------------------------------------------------------------
+    # 1. Map the instantaneous risk score to a severity level.
+    # ------------------------------------------------------------------
+    if risk_score >= 0.8:
+        current_severity = SeverityLevel.CRITICAL
+    elif risk_score >= 0.6:
+        current_severity = SeverityLevel.HIGH
+    elif risk_score >= threshold:
+        current_severity = SeverityLevel.ELEVATED
+    else:
+        current_severity = SeverityLevel.NORMAL
+
+    # ------------------------------------------------------------------
+    # 2. Record always — history must build continuously so the confirmation
+    #    window accurately reflects unbroken runs of CRITICAL readings.
+    # ------------------------------------------------------------------
+    manager.record_severity(current_severity)
+
+    # ------------------------------------------------------------------
+    # 3. Non-critical paths — return immediately, no gating needed.
+    # ------------------------------------------------------------------
+    if current_severity == SeverityLevel.NORMAL:
         return {
-            "suggested_action": "MAINTAIN",
-            "priority": "NORMAL",
-            "escalation_required": "false",
+            "action_state": "NORMAL_OPERATIONS",
+            "suggested_action": "Maintain current pump pressure and flow rate.",
+            "escalation_required": False,
+            "human_override_required": False,
+            "justification": "All hydraulic parameters are within normal operating ranges.",
+        }
+    if current_severity == SeverityLevel.ELEVATED:
+        return {
+            "action_state": "ELEVATED_MONITORING",
+            "suggested_action": (
+                "Increase monitoring frequency and verify sensor readings "
+                "against physical gauges."
+            ),
+            "escalation_required": False,
+            "human_override_required": False,
+            "justification": (
+                "Risk indicators are elevated but below the critical escalation threshold."
+            ),
+        }
+    if current_severity == SeverityLevel.HIGH:
+        return {
+            "action_state": "REDUCE_THROTTLE",
+            "suggested_action": (
+                "Reduce pump throttle by 20% and monitor intake pressure "
+                "for signs of cavitation."
+            ),
+            "escalation_required": True,
+            "human_override_required": False,
+            "justification": (
+                "High hydraulic risk detected. "
+                "Discharge pressure instability requires immediate operator attention."
+            ),
         }
 
-    if risk_score >= 0.8:
+    # ------------------------------------------------------------------
+    # 4. CRITICAL path — three sub-cases in priority order.
+    #
+    #   a) Cooldown active   → EMERGENCY_RESPONSE_ACTIVE
+    #      Emergency already escalated; rate-limiting prevents re-dispatch.
+    #      human_override_required=True because the operator must still resolve
+    #      the ongoing situation and call acknowledge_emergency().
+    #
+    #   b) Window confirmed  → PENDING_EMERGENCY_ESCALATION
+    #      Fresh confirmed emergency (or cooldown elapsed + still CRITICAL).
+    #      Requires human acknowledgment before clearing the flag.
+    #
+    #   c) Neither           → ELEVATED_MONITORING ("Spike Suppressed")
+    #      Transient CRITICAL reading without enough sustained history.
+    # ------------------------------------------------------------------
+    if manager.is_in_cooldown(ts_ms):
+        logger.info(
+            "EMERGENCY_RESPONSE_ACTIVE: ts_ms=%d within cooldown "
+            "(last_emergency_ts_ms=%d, cooldown=%dms) — suppressing re-escalation.",
+            ts_ms,
+            manager.last_emergency_ts_ms,
+            manager.cooldown_ms,
+        )
         return {
-            "suggested_action": "EMERGENCY_RESPONSE",
-            "priority": "CRITICAL",
-            "escalation_required": "true",
+            "action_state": "EMERGENCY_RESPONSE_ACTIVE",
+            "suggested_action": (
+                "Emergency protocol active. Maintain current response posture "
+                "and await stand-down from incident commander."
+            ),
+            "escalation_required": False,
+            "human_override_required": True,
+            "justification": (
+                "Emergency response is in progress. "
+                "Re-escalation is suppressed during the cooldown window."
+            ),
         }
-    elif risk_score >= 0.6:
+
+    if manager.is_emergency_confirmed():
+        manager.mark_emergency_emitted(ts_ms)
         return {
-            "suggested_action": "REDUCE_THROTTLE",
-            "priority": "HIGH",
-            "escalation_required": "true",
+            "action_state": "PENDING_EMERGENCY_ESCALATION",
+            "suggested_action": (
+                "Initiate emergency protocol. Evacuate affected sector and "
+                "establish backup water supply immediately."
+            ),
+            "escalation_required": True,
+            "human_override_required": True,
+            "justification": (
+                f"Catastrophic hydraulic state sustained for "
+                f"{manager.confirmation_window:.1f} consecutive seconds."
+            ),
         }
-    else:
-        return {
-            "suggested_action": "INCREASE_MONITORING",
-            "priority": "ELEVATED",
-            "escalation_required": "false",
-        }
+
+    # Spike: CRITICAL reading present but confirmation window not yet satisfied.
+    logger.warning(
+        "Spike Suppressed: CRITICAL reading at ts_ms=%d not sustained for "
+        "%d consecutive cycle(s) (history tail: %s). Returning ELEVATED_MONITORING.",
+        ts_ms,
+        manager.confirmation_window,
+        [str(s) for s in manager.severity_history()[-manager.confirmation_window:]],
+    )
+    return {
+        "action_state": "ELEVATED_MONITORING",
+        "suggested_action": (
+            "Increase monitoring frequency. "
+            "Verify sensor integrity — a transient critical reading was detected."
+        ),
+        "escalation_required": False,
+        "human_override_required": False,
+        "justification": (
+            f"Transient CRITICAL reading detected but not confirmed by the "
+            f"{manager.confirmation_window}-cycle consecutive-window gate."
+        ),
+    }
 
 
 class TelemetryReading(BaseModel):
@@ -283,6 +444,22 @@ def _get_or_create_buffer(incident_id: str) -> TelemetryBuffer:
         return _incident_buffers[incident_id]
 
 
+# One AgentProtocolManager per incident_id; created alongside the TelemetryBuffer
+# so both share the same lifecycle (process lifetime, keyed by incident_id).
+_incident_protocol_managers: Dict[str, AgentProtocolManager] = {}
+_protocol_managers_lock = threading.Lock()
+
+
+def _get_or_create_protocol_manager(incident_id: str) -> AgentProtocolManager:
+    with _protocol_managers_lock:
+        if incident_id not in _incident_protocol_managers:
+            _incident_protocol_managers[incident_id] = AgentProtocolManager(
+                confirmation_window=settings.emergency_confirmation_window,
+                cooldown_ms=settings.emergency_cooldown_seconds * 1_000,
+            )
+        return _incident_protocol_managers[incident_id]
+
+
 class PredictionRequest(BaseModel):
     incident_id: str = Field(..., min_length=1)
     telemetry: List[TelemetryReading] = Field(..., min_length=1)
@@ -307,9 +484,16 @@ class ReasoningResult(BaseModel):
 
 
 class AgentProtocol(BaseModel):
+    # Machine-readable state enum (used for routing / automation logic).
+    action_state: str
+    # Human-readable guidance for the incident commander / operator.
     suggested_action: str
-    priority: str
-    escalation_required: str
+    # True when the event requires immediate upstream notification.
+    escalation_required: bool
+    # True when the system is blocked until a human explicitly acknowledges.
+    human_override_required: bool
+    # Plain-English justification derived from model state and manager history.
+    justification: str
 
 
 class PredictionResponse(BaseModel):
@@ -690,9 +874,11 @@ async def predict(request: PredictionRequest):
             status_code=503, detail="Model not loaded — service not ready"
         )
 
-    # Feed incoming readings into the persistent per-incident buffer so that
-    # rolling windows can draw on history accumulated across prior API calls.
+    # Retrieve (or create) the two per-incident stateful objects that persist
+    # across API calls: the telemetry rolling buffer and the protocol manager.
     buf = _get_or_create_buffer(request.incident_id)
+    pm  = _get_or_create_protocol_manager(request.incident_id)
+
     for reading in request.telemetry:
         buf.add(reading)
 
@@ -737,18 +923,22 @@ async def predict(request: PredictionRequest):
 
     reasoning = build_reasoning(risk_score, model_state.threshold, top_features)
     agent_protocol = build_agent_protocol(
-        risk_score, model_state.threshold
+        risk_score,
+        model_state.threshold,
+        pm,
+        ts_ms=int(time.time() * 1000),
     )
 
     elapsed_ms = (time.perf_counter() - start) * 1000
 
     logger.info(
-        "Prediction: incident=%s risk=%.4f unstable=%s action=%s priority=%s latency=%.1fms",
+        "Prediction: incident=%s risk=%.4f unstable=%s action_state=%s "
+        "escalation=%s latency=%.1fms",
         request.incident_id,
         risk_score,
         risk_score >= model_state.threshold,
-        agent_protocol["suggested_action"],
-        agent_protocol["priority"],
+        agent_protocol["action_state"],
+        agent_protocol["escalation_required"],
         elapsed_ms,
     )
 
@@ -764,9 +954,11 @@ async def predict(request: PredictionRequest):
             insight=reasoning["insight"],
         ),
         agent_protocol=AgentProtocol(
+            action_state=agent_protocol["action_state"],
             suggested_action=agent_protocol["suggested_action"],
-            priority=agent_protocol["priority"],
             escalation_required=agent_protocol["escalation_required"],
+            human_override_required=agent_protocol["human_override_required"],
+            justification=agent_protocol["justification"],
         ),
         model_version=model_state.metadata.get("version", "unknown"),
         inference_time_ms=round(elapsed_ms, 1),
