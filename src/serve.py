@@ -458,12 +458,30 @@ def construct_features(
         diff_now = dp - ip
         feature_dict["pressure_differential"] = diff_now
 
-        # diff() of pressure_differential: subtract the value at the most
-        # recent prior pump reading (replicates groupby().diff()).
-        ip_prior = [v for ts, v in col_series.get("pump_intake_pressure", []) if ts < current_ts]
-        dp_prior = [v for ts, v in col_series.get("pump_discharge_pressure", []) if ts < current_ts]
-        if ip_prior and dp_prior:
-            feature_dict["pressure_diff_roc"] = diff_now - (dp_prior[-1] - ip_prior[-1])
+        # Build timestamp-keyed lookups for intake and discharge pressure.
+        # Both sensors arrive in the same pump-stream readings, so their
+        # timestamps align; intersecting the two key-sets gives us moments
+        # where a consistent differential can be computed.
+        ip_by_ts: Dict[int, float] = {
+            ts: v for ts, v in col_series.get("pump_intake_pressure", [])
+        }
+        dp_by_ts: Dict[int, float] = {
+            ts: v for ts, v in col_series.get("pump_discharge_pressure", [])
+        }
+        # Keep only timestamps where *both* sensors are present and that
+        # pre-date the current observation (mirrors shift(1) in features.py).
+        shared_prior_ts: List[int] = sorted(
+            ts for ts in set(ip_by_ts) & set(dp_by_ts) if ts < current_ts
+        )
+        if shared_prior_ts:
+            prev_ts = shared_prior_ts[-1]
+            prev_diff = dp_by_ts[prev_ts] - ip_by_ts[prev_ts]
+            # Use the actual wall-clock delta (seconds) so the gradient is
+            # physically meaningful regardless of sample rate variation.
+            dt_sec = (current_ts - prev_ts) / 1000.0
+            feature_dict["pressure_diff_roc"] = (
+                (diff_now - prev_diff) / dt_sec if dt_sec > 0.0 else np.nan
+            )
         else:
             feature_dict["pressure_diff_roc"] = np.nan
 
@@ -480,21 +498,56 @@ def construct_features(
             feature_dict["tank_time_to_empty"] = np.nan
 
     # -- nozzle_pump_ratio & nozzle_pump_divergence ---------------------
+    # features.py definition (exact parity required):
+    #   nozzle_pump_ratio     = nozzlepressurepsi / dischargepressurepsi.replace(0, NaN)
+    #   nozzle_pump_divergence = diff() of the ratio across consecutive 1-Hz rows
+    #
+    # NOTE: features.py contains no friction-loss term, hose-length coefficient,
+    # or diameter constant.  Do NOT add any such coefficient here — it would
+    # create a training/inference feature-drift that the model has never seen.
+    # If a physics correction is needed in future, add it to features.py first
+    # and mirror the identical value (ideally from a shared config) here.
     if not (np.isnan(np_) or np.isnan(dp)):
         # mirrors: dischargepressurepsi.replace(0, np.nan)
         dp_safe = dp if dp != 0.0 else np.nan
         ratio: float = (np_ / dp_safe) if not np.isnan(dp_safe) else np.nan
         feature_dict["nozzle_pump_ratio"] = ratio
 
-        # diff() of nozzle_pump_ratio
-        np_prior = [v for ts, v in col_series.get("nozzle_nozzle_pressure", []) if ts < current_ts]
-        dp_prior2 = [v for ts, v in col_series.get("pump_discharge_pressure", []) if ts < current_ts]
-        if np_prior and dp_prior2 and not np.isnan(ratio):
-            prev_dp_safe = dp_prior2[-1] if dp_prior2[-1] != 0.0 else np.nan
-            prev_ratio = (np_prior[-1] / prev_dp_safe) if not np.isnan(prev_dp_safe) else np.nan
-            feature_dict["nozzle_pump_divergence"] = (
-                (ratio - prev_ratio) if not np.isnan(prev_ratio) else np.nan
-            )
+        # nozzle and pump are different stream types whose ts_ms values do not
+        # coincide in the live buffer.  Stripping timestamps and taking [-1]
+        # independently (the old approach) risks pairing a nozzle reading from
+        # time T₁ with a pump reading from a different time T₂, producing a
+        # prev_ratio computed from temporally inconsistent sensor values.
+        #
+        # Fix: anchor on the most-recent prior nozzle timestamp, then
+        # forward-fill pump_discharge to that instant.  This mirrors the 1-Hz
+        # resample + outer merge that features.py performs before calling diff().
+        np_prior_pts: List[Tuple[int, float]] = [
+            (ts, v)
+            for ts, v in col_series.get("nozzle_nozzle_pressure", [])
+            if ts < current_ts
+        ]  # col_series entries are already sorted oldest-first (line ~407)
+        dp_all_pts: List[Tuple[int, float]] = col_series.get(
+            "pump_discharge_pressure", []
+        )
+
+        if np_prior_pts and dp_all_pts and not np.isnan(ratio):
+            prev_np_ts, prev_np_v = np_prior_pts[-1]
+            # Most recent pump discharge reading at or before the prior nozzle
+            # instant — the forward-fill equivalent for cross-stream alignment.
+            dp_at_prev = [v for ts, v in dp_all_pts if ts <= prev_np_ts]
+            if dp_at_prev:
+                prev_dp_safe = dp_at_prev[-1] if dp_at_prev[-1] != 0.0 else np.nan
+                prev_ratio: float = (
+                    (prev_np_v / prev_dp_safe)
+                    if not np.isnan(prev_dp_safe)
+                    else np.nan
+                )
+                feature_dict["nozzle_pump_divergence"] = (
+                    (ratio - prev_ratio) if not np.isnan(prev_ratio) else np.nan
+                )
+            else:
+                feature_dict["nozzle_pump_divergence"] = np.nan
         else:
             feature_dict["nozzle_pump_divergence"] = np.nan
 
