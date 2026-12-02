@@ -1,10 +1,17 @@
 __pycache__/
 *.pyc
+*.pyo
 .DS_Store
 .env
 data/
 artifacts/
 .vscode/
+
+# Virtual environments — never commit these
+venv/
+.venv/
+env/
+.env/
 
 !artifacts/.gitkeep
 !data_raw/.gitkeep

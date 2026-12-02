@@ -2,9 +2,12 @@
 serve.py — Component D: Inference Interface (JSONL-aligned version)
 """
 
+import bisect
+from collections import deque
 from pathlib import Path
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+import threading
 
 import json
 import logging
@@ -17,6 +20,8 @@ import numpy as np
 import pandas as pd
 import shap
 from fastapi import FastAPI, HTTPException, Request
+
+from protocol_manager import AgentProtocolManager, SeverityLevel
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings
@@ -26,6 +31,23 @@ class Settings(BaseSettings):
     model_dir: str = os.getenv("WATEROPS_MODEL_DIR", "./artifacts")
     log_level: str = os.getenv("WATEROPS_LOG_LEVEL", "INFO")
     enable_shap: bool = os.getenv("WATEROPS_ENABLE_SHAP", "true").lower() == "true"
+    # Number of consecutive CRITICAL prediction cycles required before
+    # EMERGENCY_RESPONSE is emitted.  Override via WATEROPS_CONFIRMATION_WINDOW.
+    emergency_confirmation_window: int = int(
+        os.getenv(
+            "WATEROPS_CONFIRMATION_WINDOW",
+            str(AgentProtocolManager.DEFAULT_CONFIRMATION_WINDOW),
+        )
+    )
+    # Seconds after an EMERGENCY_RESPONSE during which subsequent CRITICAL
+    # readings return EMERGENCY_RESPONSE_ACTIVE (rate-limiting / cooldown).
+    # Override via WATEROPS_COOLDOWN_SECONDS.
+    emergency_cooldown_seconds: int = int(
+        os.getenv(
+            "WATEROPS_COOLDOWN_SECONDS",
+            str(AgentProtocolManager.DEFAULT_COOLDOWN_MS // 1000),
+        )
+    )
 
     class Config:
         env_prefix = "WATEROPS_"
@@ -162,38 +184,280 @@ def build_reasoning(
     return {"top_drivers": top_features, "insight": insight}
 
 
-def build_agent_protocol(risk_score: float, threshold: float) -> Dict[str, str]:
-    if risk_score < threshold:
+def build_agent_protocol(
+    risk_score: float,
+    threshold: float,
+    manager: AgentProtocolManager,
+    ts_ms: int,
+) -> Dict[str, Any]:
+    """
+    Determine the agent action protocol with consecutive-window debouncing
+    and cooldown-based alert rate-limiting.
+
+    Every call records the current SeverityLevel in *manager*.  The CRITICAL
+    path is gated by two checks (evaluated in order):
+
+      1. Cooldown active  → EMERGENCY_RESPONSE_ACTIVE  (re-escalation suppressed)
+      2. Window confirmed → PENDING_EMERGENCY_ESCALATION (fresh escalation)
+      3. Neither          → ELEVATED_MONITORING          (spike suppressed)
+
+    Return schema
+    -------------
+    {
+      "action_state"          : str   # machine-readable state enum
+      "suggested_action"      : str   # human-readable operator guidance
+      "escalation_required"   : bool  # True → upstream notification required
+      "human_override_required": bool # True → blocked until operator acks
+      "justification"         : str   # plain-English derivation of the decision
+    }
+
+    Parameters
+    ----------
+    risk_score : float              Model probability output [0, 1].
+    threshold  : float              Minimum score to exceed NORMAL severity.
+    manager    : AgentProtocolManager
+                                    Per-incident state.  Must be the same
+                                    instance across calls for the same
+                                    incident so history accumulates correctly.
+    ts_ms      : int                Wall-clock epoch-ms of this prediction cycle.
+    """
+    # ------------------------------------------------------------------
+    # 1. Map the instantaneous risk score to a severity level.
+    # ------------------------------------------------------------------
+    if risk_score >= 0.8:
+        current_severity = SeverityLevel.CRITICAL
+    elif risk_score >= 0.6:
+        current_severity = SeverityLevel.HIGH
+    elif risk_score >= threshold:
+        current_severity = SeverityLevel.ELEVATED
+    else:
+        current_severity = SeverityLevel.NORMAL
+
+    # ------------------------------------------------------------------
+    # 2. Record always — history must build continuously so the confirmation
+    #    window accurately reflects unbroken runs of CRITICAL readings.
+    # ------------------------------------------------------------------
+    manager.record_severity(current_severity)
+
+    # ------------------------------------------------------------------
+    # 3. Non-critical paths — return immediately, no gating needed.
+    # ------------------------------------------------------------------
+    if current_severity == SeverityLevel.NORMAL:
         return {
-            "suggested_action": "MAINTAIN",
-            "priority": "NORMAL",
-            "escalation_required": "false",
+            "action_state": "NORMAL_OPERATIONS",
+            "suggested_action": "Maintain current pump pressure and flow rate.",
+            "escalation_required": False,
+            "human_override_required": False,
+            "justification": "All hydraulic parameters are within normal operating ranges.",
+        }
+    if current_severity == SeverityLevel.ELEVATED:
+        return {
+            "action_state": "ELEVATED_MONITORING",
+            "suggested_action": (
+                "Increase monitoring frequency and verify sensor readings "
+                "against physical gauges."
+            ),
+            "escalation_required": False,
+            "human_override_required": False,
+            "justification": (
+                "Risk indicators are elevated but below the critical escalation threshold."
+            ),
+        }
+    if current_severity == SeverityLevel.HIGH:
+        return {
+            "action_state": "REDUCE_THROTTLE",
+            "suggested_action": (
+                "Reduce pump throttle by 20% and monitor intake pressure "
+                "for signs of cavitation."
+            ),
+            "escalation_required": True,
+            "human_override_required": False,
+            "justification": (
+                "High hydraulic risk detected. "
+                "Discharge pressure instability requires immediate operator attention."
+            ),
         }
 
-    if risk_score >= 0.8:
+    # ------------------------------------------------------------------
+    # 4. CRITICAL path — three sub-cases in priority order.
+    #
+    #   a) Cooldown active   → EMERGENCY_RESPONSE_ACTIVE
+    #      Emergency already escalated; rate-limiting prevents re-dispatch.
+    #      human_override_required=True because the operator must still resolve
+    #      the ongoing situation and call acknowledge_emergency().
+    #
+    #   b) Window confirmed  → PENDING_EMERGENCY_ESCALATION
+    #      Fresh confirmed emergency (or cooldown elapsed + still CRITICAL).
+    #      Requires human acknowledgment before clearing the flag.
+    #
+    #   c) Neither           → ELEVATED_MONITORING ("Spike Suppressed")
+    #      Transient CRITICAL reading without enough sustained history.
+    # ------------------------------------------------------------------
+    if manager.is_in_cooldown(ts_ms):
+        logger.info(
+            "EMERGENCY_RESPONSE_ACTIVE: ts_ms=%d within cooldown "
+            "(last_emergency_ts_ms=%d, cooldown=%dms) — suppressing re-escalation.",
+            ts_ms,
+            manager.last_emergency_ts_ms,
+            manager.cooldown_ms,
+        )
         return {
-            "suggested_action": "EMERGENCY_RESPONSE",
-            "priority": "CRITICAL",
-            "escalation_required": "true",
+            "action_state": "EMERGENCY_RESPONSE_ACTIVE",
+            "suggested_action": (
+                "Emergency protocol active. Maintain current response posture "
+                "and await stand-down from incident commander."
+            ),
+            "escalation_required": False,
+            "human_override_required": True,
+            "justification": (
+                "Emergency response is in progress. "
+                "Re-escalation is suppressed during the cooldown window."
+            ),
         }
-    elif risk_score >= 0.6:
+
+    if manager.is_emergency_confirmed():
+        manager.mark_emergency_emitted(ts_ms)
         return {
-            "suggested_action": "REDUCE_THROTTLE",
-            "priority": "HIGH",
-            "escalation_required": "true",
+            "action_state": "PENDING_EMERGENCY_ESCALATION",
+            "suggested_action": (
+                "Initiate emergency protocol. Evacuate affected sector and "
+                "establish backup water supply immediately."
+            ),
+            "escalation_required": True,
+            "human_override_required": True,
+            "justification": (
+                f"Catastrophic hydraulic state sustained for "
+                f"{manager.confirmation_window:.1f} consecutive seconds."
+            ),
         }
-    else:
-        return {
-            "suggested_action": "INCREASE_MONITORING",
-            "priority": "ELEVATED",
-            "escalation_required": "false",
-        }
+
+    # Spike: CRITICAL reading present but confirmation window not yet satisfied.
+    logger.warning(
+        "Spike Suppressed: CRITICAL reading at ts_ms=%d not sustained for "
+        "%d consecutive cycle(s) (history tail: %s). Returning ELEVATED_MONITORING.",
+        ts_ms,
+        manager.confirmation_window,
+        [str(s) for s in manager.severity_history()[-manager.confirmation_window:]],
+    )
+    return {
+        "action_state": "ELEVATED_MONITORING",
+        "suggested_action": (
+            "Increase monitoring frequency. "
+            "Verify sensor integrity — a transient critical reading was detected."
+        ),
+        "escalation_required": False,
+        "human_override_required": False,
+        "justification": (
+            f"Transient CRITICAL reading detected but not confirmed by the "
+            f"{manager.confirmation_window}-cycle consecutive-window gate."
+        ),
+    }
 
 
 class TelemetryReading(BaseModel):
     ts_ms: int = Field(..., gt=0, description="Event timestamp in epoch ms")
     stream_type: str = Field(..., description="pump, nozzle, or supply")
     payload: Dict[str, Any] = Field(default_factory=dict)
+
+
+MAX_BUFFER_WINDOW_MS: int = 60_000  # 60 seconds — matches the largest rolling window
+
+
+class TelemetryBuffer:
+    """
+    Thread-safe, time-sorted rolling buffer of TelemetryReading objects.
+
+    Readings are stored in a deque ordered by ts_ms (ascending). On each
+    ``add`` call, readings older than MAX_BUFFER_WINDOW_MS relative to the
+    newest arrival are pruned so the deque never grows unbounded.
+
+    The buffer is keyed per incident_id and lives for the lifetime of the
+    service process (see ``_incident_buffers`` below).
+    """
+
+    def __init__(self, max_window_ms: int = MAX_BUFFER_WINDOW_MS) -> None:
+        self._max_window_ms = max_window_ms
+        self._buf: deque = deque()          # deque[TelemetryReading], oldest-first
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------------
+    # Mutation
+    # ------------------------------------------------------------------
+
+    def add(self, reading: TelemetryReading) -> None:
+        """Insert *reading* and prune readings that have fallen outside the window."""
+        with self._lock:
+            # Insert in sorted position so the deque stays time-ordered even
+            # if readings arrive slightly out of order.
+            if self._buf and reading.ts_ms < self._buf[-1].ts_ms:
+                keys = [r.ts_ms for r in self._buf]
+                idx = bisect.bisect_left(keys, reading.ts_ms)
+                self._buf.insert(idx, reading)
+            else:
+                self._buf.append(reading)
+
+            self._prune()
+
+    def _prune(self) -> None:
+        """Remove readings older than max_window_ms relative to the newest entry."""
+        if not self._buf:
+            return
+        cutoff_ms = self._buf[-1].ts_ms - self._max_window_ms
+        while self._buf and self._buf[0].ts_ms < cutoff_ms:
+            self._buf.popleft()
+
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
+
+    def get_window(self, window_ms: int) -> List[TelemetryReading]:
+        """
+        Return all readings within the most recent *window_ms* milliseconds.
+
+        The returned list is a snapshot (not a view) ordered oldest-first.
+        """
+        with self._lock:
+            if not self._buf:
+                return []
+            cutoff_ms = self._buf[-1].ts_ms - window_ms
+            return [r for r in self._buf if r.ts_ms >= cutoff_ms]
+
+    def get_all(self) -> List[TelemetryReading]:
+        """Return a snapshot of all buffered readings, oldest-first."""
+        with self._lock:
+            return list(self._buf)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._buf)
+
+
+# One buffer per incident_id; persists for the lifetime of the process.
+_incident_buffers: Dict[str, TelemetryBuffer] = {}
+_buffers_lock = threading.Lock()
+
+
+def _get_or_create_buffer(incident_id: str) -> TelemetryBuffer:
+    with _buffers_lock:
+        if incident_id not in _incident_buffers:
+            _incident_buffers[incident_id] = TelemetryBuffer()
+        return _incident_buffers[incident_id]
+
+
+# One AgentProtocolManager per incident_id; created alongside the TelemetryBuffer
+# so both share the same lifecycle (process lifetime, keyed by incident_id).
+_incident_protocol_managers: Dict[str, AgentProtocolManager] = {}
+_protocol_managers_lock = threading.Lock()
+
+
+def _get_or_create_protocol_manager(incident_id: str) -> AgentProtocolManager:
+    with _protocol_managers_lock:
+        if incident_id not in _incident_protocol_managers:
+            _incident_protocol_managers[incident_id] = AgentProtocolManager(
+                confirmation_window=settings.emergency_confirmation_window,
+                cooldown_ms=settings.emergency_cooldown_seconds * 1_000,
+            )
+        return _incident_protocol_managers[incident_id]
 
 
 class PredictionRequest(BaseModel):
@@ -220,9 +484,16 @@ class ReasoningResult(BaseModel):
 
 
 class AgentProtocol(BaseModel):
+    # Machine-readable state enum (used for routing / automation logic).
+    action_state: str
+    # Human-readable guidance for the incident commander / operator.
     suggested_action: str
-    priority: str
-    escalation_required: str
+    # True when the event requires immediate upstream notification.
+    escalation_required: bool
+    # True when the system is blocked until a human explicitly acknowledges.
+    human_override_required: bool
+    # Plain-English justification derived from model state and manager history.
+    justification: str
 
 
 class PredictionResponse(BaseModel):
@@ -240,99 +511,248 @@ class HealthResponse(BaseModel):
     model_version: Optional[str] = None
 
 
+# ---------------------------------------------------------------------------
+# Feature-construction constants — must stay in sync with features.py
+# ---------------------------------------------------------------------------
+
+# Payload key → short column suffix, per stream type.
+# Combined with stream_type prefix to form the full column name used during
+# training (e.g. "pump_discharge_pressure", "supply_residual_pressure").
+_STREAM_KEY_MAP: Dict[str, Dict[str, str]] = {
+    "pump": {
+        "engine_rpm": "rpm",
+        "throttle_pct": "throttle",
+        "intake_pressure_psi": "intake_pressure",
+        "discharge_pressure_psi": "discharge_pressure",
+        "tank_level_gal": "tank_level",
+    },
+    "nozzle": {
+        "nozzle_pressure_psi": "nozzle_pressure",
+        "flow_gpm": "flow_estimate",
+        "nozzle_setting_gpm": "nozzle_setting",
+    },
+    "supply": {
+        "residual_pressure_psi": "residual_pressure",
+        "static_pressure_psi": "static_pressure",
+    },
+}
+
+# Rolling window sizes in milliseconds — mirrors features.py DEFAULT_WINDOW_SIZES=[10,30,60].
+_WINDOW_MS: List[int] = [10_000, 30_000, 60_000]
+_WINDOW_LABELS: List[str] = ["10s", "30s", "60s"]
+
+
 def construct_features(
     telemetry: List[TelemetryReading], feature_columns: List[str]
 ) -> np.ndarray:
-    rows: List[Dict[str, Any]] = []
+    """
+    Build a single feature vector from a time-sorted TelemetryReading snapshot
+    (sourced from TelemetryBuffer.get_all()).
+
+    Rolling-stat parity with features.py:
+      • Shift(1) guard  — each window uses readings strictly BEFORE current_ts,
+                          matching the groupby().shift(1) applied in training.
+      • min_periods=1   — mean / min / max compute with ≥ 1 prior reading.
+      • ddof=1 for std  — requires ≥ 2 prior readings; otherwise NaN, matching
+                          pandas Rolling.std() default.
+      • Time-based windows — readings where
+          current_ts_ms - reading_ts_ms < window_ms  (no row-count assumption).
+      • Domain features mirror _add_domain_features() in features.py exactly,
+        including replace(0, NaN) for the nozzle/pump pressure ratio and the
+        polyfit slope for supply residual trend.
+    """
+    if not telemetry:
+        return np.full((1, len(feature_columns)), np.nan, dtype=np.float64)
+
+    # ------------------------------------------------------------------ #
+    # 1. Decode payload into per-column time series                       #
+    #    col_series: {col_name: [(ts_ms, value), ...]}  oldest-first      #
+    # ------------------------------------------------------------------ #
+    col_series: Dict[str, List[Tuple[int, float]]] = {}
 
     for reading in telemetry:
-        row: Dict[str, Any] = {
-            "ts_ms": reading.ts_ms,
-            "stream_type": reading.stream_type,
-        }
+        key_map = _STREAM_KEY_MAP.get(reading.stream_type, {})
+        for k, raw_v in reading.payload.items():
+            if not isinstance(raw_v, (int, float)):
+                continue
+            v = float(raw_v)
+            if v != v:  # NaN guard
+                continue
+            short = key_map.get(k, k)
+            col_name = f"{reading.stream_type}_{short}"
+            col_series.setdefault(col_name, []).append((reading.ts_ms, v))
 
-        if reading.stream_type == "pump":
-            key_map = {
-                "engine_rpm": "rpm",
-                "throttle_pct": "throttle",
-                "intake_pressure_psi": "intake_pressure",
-                "discharge_pressure_psi": "discharge_pressure",
-                "tank_level_gal": "tank_level",
-            }
-        elif reading.stream_type == "nozzle":
-            key_map = {
-                "nozzle_pressure_psi": "nozzle_pressure",
-                "flow_gpm": "flow_estimate",
-                "nozzle_setting_gpm": "nozzle_setting",
-            }
-        elif reading.stream_type == "supply":
-            key_map = {
-                "residual_pressure_psi": "residual_pressure",
-                "static_pressure_psi": "static_pressure",
-            }
-        else:
-            key_map = {}
+    if not col_series:
+        return np.full((1, len(feature_columns)), np.nan, dtype=np.float64)
 
-        for k, v in reading.payload.items():
-            renamed = key_map.get(k, k)
-            col_name = f"{reading.stream_type}_{renamed}"
-            row[col_name] = v
+    # Buffer guarantees oldest-first order; sort defensively in case caller
+    # passes an unsorted snapshot.
+    for col in col_series:
+        col_series[col].sort(key=lambda x: x[0])
 
-        rows.append(row)
+    # current_ts: timestamp of the most recent observation across all streams.
+    current_ts: int = max(pts[-1][0] for pts in col_series.values())
 
-    df = pd.DataFrame(rows).sort_values("ts_ms")
+    feature_dict: Dict[str, float] = {}
 
-    feature_dict: Dict[str, Any] = {}
+    # ------------------------------------------------------------------ #
+    # 2. Current (latest) value for each column                           #
+    # ------------------------------------------------------------------ #
+    current_vals: Dict[str, float] = {}
+    for col, pts in col_series.items():
+        # Latest reading at or before current_ts.
+        candidates = [v for ts, v in pts if ts <= current_ts]
+        if candidates:
+            current_vals[col] = candidates[-1]
+            feature_dict[col] = candidates[-1]
 
-    numeric_cols = [
-        c
-        for c in df.columns
-        if c not in ("ts_ms", "stream_type")
-        and pd.api.types.is_numeric_dtype(df[c])
-    ]
+    # ------------------------------------------------------------------ #
+    # 3. Rolling stats — mirrors _add_rolling_features() in features.py  #
+    # ------------------------------------------------------------------ #
+    for col, pts in col_series.items():
+        # "prior" replicates shift(1): exclude the reading at current_ts
+        # so the current observation is never part of its own window.
+        prior: List[Tuple[int, float]] = [(ts, v) for ts, v in pts if ts < current_ts]
 
-    for col in numeric_cols:
-        series = df[col].dropna()
-        if series.empty:
-            feature_dict[col] = np.nan
-            continue
+        for w_ms, w_label in zip(_WINDOW_MS, _WINDOW_LABELS):
+            cutoff_ts = current_ts - w_ms
+            window_vals = np.array(
+                [v for ts, v in prior if ts >= cutoff_ts], dtype=np.float64
+            )
+            n = len(window_vals)
 
-        feature_dict[col] = series.iloc[-1]
+            # mean / min / max: min_periods=1 — compute with at least one reading.
+            feature_dict[f"{col}_mean_{w_label}"] = float(np.mean(window_vals))          if n >= 1 else np.nan
+            feature_dict[f"{col}_min_{w_label}"]  = float(np.min(window_vals))           if n >= 1 else np.nan
+            feature_dict[f"{col}_max_{w_label}"]  = float(np.max(window_vals))           if n >= 1 else np.nan
+            # std: ddof=1 — matches pandas Rolling.std(); NaN when n < 2.
+            feature_dict[f"{col}_std_{w_label}"]  = float(np.std(window_vals, ddof=1))   if n >= 2 else np.nan
 
-        for suffix, func in [
-            ("mean", np.nanmean),
-            ("std", np.nanstd),
-            ("min", np.nanmin),
-            ("max", np.nanmax),
-        ]:
-            for w_label in ["10s", "30s", "60s"]:
-                key = f"{col}_{suffix}_{w_label}"
-                if key in feature_columns:
-                    feature_dict[key] = func(series.values)
+    # ------------------------------------------------------------------ #
+    # 4. Domain features — mirrors _add_domain_features() in features.py #
+    # ------------------------------------------------------------------ #
+    ip: float = current_vals.get("pump_intake_pressure", np.nan)
+    dp: float = current_vals.get("pump_discharge_pressure", np.nan)
+    np_: float = current_vals.get("nozzle_nozzle_pressure", np.nan)
+    tl: float = current_vals.get("pump_tank_level", np.nan)
+    rp: float = current_vals.get("supply_residual_pressure", np.nan)
 
-    ip = feature_dict.get("pump_intake_pressure", np.nan)
-    dp = feature_dict.get("pump_discharge_pressure", np.nan)
-
+    # -- pressure_differential & pressure_diff_roc ----------------------
     if not (np.isnan(ip) or np.isnan(dp)):
-        feature_dict["pressure_differential"] = dp - ip
-        feature_dict["pressure_diff_roc"] = 0.0
+        diff_now = dp - ip
+        feature_dict["pressure_differential"] = diff_now
 
-    np_ = feature_dict.get("nozzle_nozzle_pressure", np.nan)
-    if not np.isnan(np_) and not np.isnan(dp) and dp != 0:
-        feature_dict["nozzle_pump_ratio"] = np_ / dp
-        feature_dict["nozzle_pump_divergence"] = 0.0
+        # Build timestamp-keyed lookups for intake and discharge pressure.
+        # Both sensors arrive in the same pump-stream readings, so their
+        # timestamps align; intersecting the two key-sets gives us moments
+        # where a consistent differential can be computed.
+        ip_by_ts: Dict[int, float] = {
+            ts: v for ts, v in col_series.get("pump_intake_pressure", [])
+        }
+        dp_by_ts: Dict[int, float] = {
+            ts: v for ts, v in col_series.get("pump_discharge_pressure", [])
+        }
+        # Keep only timestamps where *both* sensors are present and that
+        # pre-date the current observation (mirrors shift(1) in features.py).
+        shared_prior_ts: List[int] = sorted(
+            ts for ts in set(ip_by_ts) & set(dp_by_ts) if ts < current_ts
+        )
+        if shared_prior_ts:
+            prev_ts = shared_prior_ts[-1]
+            prev_diff = dp_by_ts[prev_ts] - ip_by_ts[prev_ts]
+            # Use the actual wall-clock delta (seconds) so the gradient is
+            # physically meaningful regardless of sample rate variation.
+            dt_sec = (current_ts - prev_ts) / 1000.0
+            feature_dict["pressure_diff_roc"] = (
+                (diff_now - prev_diff) / dt_sec if dt_sec > 0.0 else np.nan
+            )
+        else:
+            feature_dict["pressure_diff_roc"] = np.nan
 
-    tl = feature_dict.get("pump_tank_level", np.nan)
+    # -- tank_level_roc & tank_time_to_empty ----------------------------
     if not np.isnan(tl):
-        tl_series = df.get("pump_tank_level", pd.Series(dtype=float)).dropna()
-        if len(tl_series) > 1:
-            feature_dict["tank_level_roc"] = float(tl_series.diff().iloc[-1])
-            roc = feature_dict["tank_level_roc"]
-            if roc < 0:
-                feature_dict["tank_time_to_empty"] = -tl / roc
-            else:
-                feature_dict["tank_time_to_empty"] = np.nan
+        tank_prior = [v for ts, v in col_series.get("pump_tank_level", []) if ts < current_ts]
+        if tank_prior:
+            roc = tl - tank_prior[-1]
+            feature_dict["tank_level_roc"] = roc
+            # mirrors: np.where(tank_level_roc < 0, -level / roc, NaN)
+            feature_dict["tank_time_to_empty"] = (-tl / roc) if roc < 0 else np.nan
+        else:
+            feature_dict["tank_level_roc"] = np.nan
+            feature_dict["tank_time_to_empty"] = np.nan
 
+    # -- nozzle_pump_ratio & nozzle_pump_divergence ---------------------
+    # features.py definition (exact parity required):
+    #   nozzle_pump_ratio     = nozzlepressurepsi / dischargepressurepsi.replace(0, NaN)
+    #   nozzle_pump_divergence = diff() of the ratio across consecutive 1-Hz rows
+    #
+    # NOTE: features.py contains no friction-loss term, hose-length coefficient,
+    # or diameter constant.  Do NOT add any such coefficient here — it would
+    # create a training/inference feature-drift that the model has never seen.
+    # If a physics correction is needed in future, add it to features.py first
+    # and mirror the identical value (ideally from a shared config) here.
+    if not (np.isnan(np_) or np.isnan(dp)):
+        # mirrors: dischargepressurepsi.replace(0, np.nan)
+        dp_safe = dp if dp != 0.0 else np.nan
+        ratio: float = (np_ / dp_safe) if not np.isnan(dp_safe) else np.nan
+        feature_dict["nozzle_pump_ratio"] = ratio
+
+        # nozzle and pump are different stream types whose ts_ms values do not
+        # coincide in the live buffer.  Stripping timestamps and taking [-1]
+        # independently (the old approach) risks pairing a nozzle reading from
+        # time T₁ with a pump reading from a different time T₂, producing a
+        # prev_ratio computed from temporally inconsistent sensor values.
+        #
+        # Fix: anchor on the most-recent prior nozzle timestamp, then
+        # forward-fill pump_discharge to that instant.  This mirrors the 1-Hz
+        # resample + outer merge that features.py performs before calling diff().
+        np_prior_pts: List[Tuple[int, float]] = [
+            (ts, v)
+            for ts, v in col_series.get("nozzle_nozzle_pressure", [])
+            if ts < current_ts
+        ]  # col_series entries are already sorted oldest-first (line ~407)
+        dp_all_pts: List[Tuple[int, float]] = col_series.get(
+            "pump_discharge_pressure", []
+        )
+
+        if np_prior_pts and dp_all_pts and not np.isnan(ratio):
+            prev_np_ts, prev_np_v = np_prior_pts[-1]
+            # Most recent pump discharge reading at or before the prior nozzle
+            # instant — the forward-fill equivalent for cross-stream alignment.
+            dp_at_prev = [v for ts, v in dp_all_pts if ts <= prev_np_ts]
+            if dp_at_prev:
+                prev_dp_safe = dp_at_prev[-1] if dp_at_prev[-1] != 0.0 else np.nan
+                prev_ratio: float = (
+                    (prev_np_v / prev_dp_safe)
+                    if not np.isnan(prev_dp_safe)
+                    else np.nan
+                )
+                feature_dict["nozzle_pump_divergence"] = (
+                    (ratio - prev_ratio) if not np.isnan(prev_ratio) else np.nan
+                )
+            else:
+                feature_dict["nozzle_pump_divergence"] = np.nan
+        else:
+            feature_dict["nozzle_pump_divergence"] = np.nan
+
+    # -- supply_residual_trend_{10,30}s ---------------------------------
+    # mirrors: shifted rolling polyfit on residualpressurepsi in features.py.
+    # "shifted" → uses prior readings only (ts < current_ts).
+    if not np.isnan(rp):
+        rp_prior = [(ts, v) for ts, v in col_series.get("supply_residual_pressure", []) if ts < current_ts]
+        for w_ms, w_label in [(10_000, "10s"), (30_000, "30s")]:
+            cutoff_ts = current_ts - w_ms
+            window_rp = [v for ts, v in rp_prior if ts >= cutoff_ts]
+            if len(window_rp) > 1:
+                slope = float(np.polyfit(range(len(window_rp)), window_rp, 1)[0])
+            else:
+                # mirrors: lambda x: 0.0 if len(x) <= 1
+                slope = 0.0
+            feature_dict[f"supply_residual_trend_{w_label}"] = slope
+
+    # ------------------------------------------------------------------ #
+    # 5. Assemble vector in model-expected column order                   #
+    # ------------------------------------------------------------------ #
     vector = [feature_dict.get(col, np.nan) for col in feature_columns]
     return np.array(vector, dtype=np.float64).reshape(1, -1)
 
@@ -454,10 +874,30 @@ async def predict(request: PredictionRequest):
             status_code=503, detail="Model not loaded — service not ready"
         )
 
+    # Retrieve (or create) the two per-incident stateful objects that persist
+    # across API calls: the telemetry rolling buffer and the protocol manager.
+    buf = _get_or_create_buffer(request.incident_id)
+    pm  = _get_or_create_protocol_manager(request.incident_id)
+
+    for reading in request.telemetry:
+        buf.add(reading)
+
+    # Use the full 60-second history for feature construction rather than only
+    # the readings that arrived in this single request.
+    buffered_telemetry = buf.get_all()
+    logger.debug(
+        "Buffer[%s]: %d readings spanning %dms",
+        request.incident_id,
+        len(buffered_telemetry),
+        (buffered_telemetry[-1].ts_ms - buffered_telemetry[0].ts_ms)
+        if len(buffered_telemetry) > 1
+        else 0,
+    )
+
     start = time.perf_counter()
     try:
         features = construct_features(
-            request.telemetry, model_state.feature_columns
+            buffered_telemetry, model_state.feature_columns
         )
     except Exception as e:
         logger.error(f"Feature construction failed: {e}")
@@ -483,18 +923,22 @@ async def predict(request: PredictionRequest):
 
     reasoning = build_reasoning(risk_score, model_state.threshold, top_features)
     agent_protocol = build_agent_protocol(
-        risk_score, model_state.threshold
+        risk_score,
+        model_state.threshold,
+        pm,
+        ts_ms=int(time.time() * 1000),
     )
 
     elapsed_ms = (time.perf_counter() - start) * 1000
 
     logger.info(
-        "Prediction: incident=%s risk=%.4f unstable=%s action=%s priority=%s latency=%.1fms",
+        "Prediction: incident=%s risk=%.4f unstable=%s action_state=%s "
+        "escalation=%s latency=%.1fms",
         request.incident_id,
         risk_score,
         risk_score >= model_state.threshold,
-        agent_protocol["suggested_action"],
-        agent_protocol["priority"],
+        agent_protocol["action_state"],
+        agent_protocol["escalation_required"],
         elapsed_ms,
     )
 
@@ -510,9 +954,11 @@ async def predict(request: PredictionRequest):
             insight=reasoning["insight"],
         ),
         agent_protocol=AgentProtocol(
+            action_state=agent_protocol["action_state"],
             suggested_action=agent_protocol["suggested_action"],
-            priority=agent_protocol["priority"],
             escalation_required=agent_protocol["escalation_required"],
+            human_override_required=agent_protocol["human_override_required"],
+            justification=agent_protocol["justification"],
         ),
         model_version=model_state.metadata.get("version", "unknown"),
         inference_time_ms=round(elapsed_ms, 1),
